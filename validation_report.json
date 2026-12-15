@@ -1,0 +1,53 @@
+{
+  "train_stats": {
+    "candidate_count": 37260,
+    "candidate_rows": 37097,
+    "skipped_positive": 68
+  },
+  "val_stats": {
+    "candidate_count": 5882,
+    "candidate_rows": 5882,
+    "skipped_positive": 0
+  },
+  "Goods": {
+    "F1": 0.8616852146263911,
+    "P": 314,
+    "T": 315,
+    "C": 271,
+    "threshold": 0.49,
+    "train_candidate_rows": 7954,
+    "train_positive_candidates": 2049,
+    "val_candidate_rows": 1349
+  },
+  "Transport": {
+    "F1": 0.8749172733289212,
+    "P": 766,
+    "T": 745,
+    "C": 661,
+    "threshold": 0.36,
+    "train_candidate_rows": 8425,
+    "train_positive_candidates": 3121,
+    "val_candidate_rows": 1994
+  },
+  "Realty": {
+    "F1": 0.7857142857142857,
+    "P": 151,
+    "T": 157,
+    "C": 121,
+    "threshold": 0.67,
+    "train_candidate_rows": 7055,
+    "train_positive_candidates": 1461,
+    "val_candidate_rows": 1067
+  },
+  "Services": {
+    "F1": 0.5714285714285714,
+    "P": 58,
+    "T": 47,
+    "C": 30,
+    "threshold": 0.51,
+    "train_candidate_rows": 13663,
+    "train_positive_candidates": 615,
+    "val_candidate_rows": 1472
+  },
+  "macro_f1": 0.7734363362745424
+}
