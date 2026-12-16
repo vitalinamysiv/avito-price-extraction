@@ -1,15 +1,18 @@
-"""Experimental v5 inference: preserve the v4 ensemble and add a Services-specific intent layer.
+"""Inference for extracting the maximum acceptable buyer price from Avito chats.
 
-The Services rule weights are exploratory and were selected against the supplied validation set.
-They should not be treated as an independent estimate of hidden-test performance.
+The Services-specific rules were tuned on the supplied validation set; the reported
+validation metric is therefore not an independent estimate of hidden-test performance.
 """
 import os
 os.environ.setdefault('OMP_NUM_THREADS','2')
 os.environ.setdefault('OPENBLAS_NUM_THREADS','2')
-import argparse, joblib, pandas as pd, numpy as np, re
+import argparse, joblib, pandas as pd, numpy as np, re, sys
 from collections import defaultdict
-from model_v4 import VERTICALS, base_scores
-from model_v3 import metric
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent
+
+from ensemble_model import VERTICALS, base_scores
+from context_model import metric
 
 # Explicit cues that the amount is a buyer's acceptable budget/offer.
 STRONG1 = re.compile(r'(?:ближе\s+к|цену\s+вижу|хотелось\s+бы\s+в|уложиться|могу\s+набрать|можем\s+набрать|готов\w*\s+отдать|готов\w*\s+взять|край\s+это|крайн\w*|за\s*[+±]|в\s+рай(?:не|оне)|в\s+тысяч\s+\d|в\s+пределах|хочу\s+по|по\s+\d)', re.I)
@@ -83,18 +86,17 @@ def services_predictions(rows, scores):
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--input',required=True)
-    ap.add_argument('--model-v2',default='v2/artifacts_v2/price_extractor_v2.joblib')
-    ap.add_argument('--model-v3',default='v3/artifacts_v3/price_extractor_v3.joblib')
-    ap.add_argument('--model-v4',default='v4/artifacts_v4/price_extractor_v4.joblib')
-    ap.add_argument('--output',default='answer_v5.csv')
+    ap.add_argument('--base-model',default='artifacts/price_extractor.joblib')
+    ap.add_argument('--context-model',default='artifacts/context_classifier.joblib')
+    ap.add_argument('--ensemble-model',default='artifacts/ensemble_classifier.joblib')
+    ap.add_argument('--output',default='answer.csv')
     ap.add_argument('--validation',action='store_true',help='write category metrics to stdout when input includes target')
     args=ap.parse_args()
     df=pd.read_csv(args.input,dtype=str,keep_default_na=False)
-    b=joblib.load(args.model_v2); s=joblib.load(args.model_v3); t=joblib.load(args.model_v4)
+    b=joblib.load(args.base_model); s=joblib.load(args.context_model); t=joblib.load(args.ensemble_model)
     rows,base_prob=base_scores(df,b,s)
-    # Keep the verified v4 output for Goods, Transport and Realty.
-    # Reuse the official v4 inference path by importing its prediction logic inline.
-    from model_v4 import make_rows, transform_sparse, more_features, key, final_scores, pick
+    # For Goods, Transport and Realty, use the calibrated ensemble ranking.
+    from ensemble_model import make_rows, transform_sparse, more_features, key, final_scores, pick
     br,bs=base_scores(df,b,s)
     old={key(r):v for r,v in zip(br,bs)}
     vr,stats=make_rows(df,False)

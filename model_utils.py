@@ -1,203 +1,197 @@
+"""Price span candidate extraction and ranking with dialog context."""
+import re
 import json
 import math
-import re
-from collections import Counter, defaultdict
-
+from collections import defaultdict, Counter
 import numpy as np
-import pandas as pd
 from scipy.sparse import hstack
 from sklearn.feature_extraction import DictVectorizer
 from sklearn.feature_extraction.text import TfidfVectorizer
+from candidate_extraction import extract_candidates, parse_amount, normalize_str
 
-from candidate_extraction import extract_candidates, normalize_str, parse_amount, target_matches
+VERTICALS = ['Goods','Transport','Realty','Services']
+# Explicit variants ensure that periods, nonbreaking spaces and currency
+# suffixes remain exactly as they appeared in the buyer's message.
+WS = r'[ \t\u00a0\u2009\u202f]'
+NUM = r"(?:\d{1,4}(?:[ .,'’\u00a0\u2009\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,'’]\d+)?)"
+SCALE = r'(?:тысяч\w*|тыщ\w*|тыс\.?|млрд\.?|миллиард\w*|миллион\w*|милли?\.?|млн\.?|мильон\w*|лям\w*|лимон\w*|т\.?р\.?|тр\.?|т\.?|к|k|мл|м|мр)'
+CURR = r'(?:рубл\w*|руб\.?|р\.?|₽|доллар\w*|долл\.?|\$|евро|€|у\.?е\.?)'
+BOUND = r'(?![\w])'
+PATS = [
+    re.compile(r'(?<!\d)'+NUM+WS+r'*'+SCALE+BOUND, re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*'+CURR+BOUND, re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*'+SCALE+WS+r'*'+CURR+BOUND, re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*'+SCALE+WS+r'+'+NUM+BOUND, re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*(?:'+SCALE+r')?'+WS+r'*(?:'+CURR+r')?'+WS+r'*(?:/\s*(?:мес\.?|месяц|сутки|час)|в\s+месяц|за\s+месяц|\+\s*(?:ку|к/у|коммунал\w*))'+BOUND,re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*[-–—]'+WS+r'*'+NUM+WS+r'*(?:'+SCALE+r'|'+CURR+r')?'+BOUND,re.I),
+    re.compile(r'(?<!\d)'+NUM+WS+r'*\+'+WS+r'*'+NUM+WS+r'*(?:'+SCALE+r'|'+CURR+r')?'+BOUND,re.I),
+    re.compile(r'(?<!\d)'+NUM,re.I)
+]
+CUES_POS = ['бюджет','максимум','макс','готов','предлага','устро','соглас','заберу','забрать','куплю','купить','возьму','взять','отдад','отдашь','уступ','договор','торг','рассмотр','сдад','сним','снять','могу','располаг','на руках','не больше','не более','потянуть','потрачу','беру','подойд','возможно','реально','стоит','по цене','за сколько','за эту','скинуть','сделаете','можно','давайте']
+CUES_NEG = ['доставка','скидка','доплата','доплат','обмен','рассроч','предоплат','аванс','номер','телефон','адрес','площад','кв.м','кв м','м²','км','размер','год выпуск','пробег','подъезд','этаж','метр','сантиметр','мм','объем','объём','количество','штук','страниц','часов','минут','дней','недел','фото','дат','руб/час','погон','за штуку','за метр','цена в объяв','цена указ','вы указ','у вас','продав','старая цена']
+def tokenize_num(text):
+    return re.sub(r'\d+', ' NUM ', text.lower())
 
-CURRENCY_RE = re.compile(r'руб|р\.?|₽|долл|\$|евро|€|у\.е', re.I)
-SCALE_RE = re.compile(r'тыс|тыщ|тысяч|млн|миллион|млрд|миллиард|лям|лимон|\dк\b|\dт\b|косар', re.I)
-POSITIVE_CUES = ['за ', 'до ', 'максимум', 'не больше', 'не более', 'готов', 'предлагаю', 'бюджет', 'заберу', 'куплю', 'возьму', 'отдадите', 'договоримся', 'устраивает', 'могу', 'располагаю', 'есть на руках', 'всего', 'только']
-NEGATIVE_CUES = ['доставка', 'скидка', 'доплат', 'обмен', 'рассроч', 'предоплат', 'аванс', 'в месяц', 'за месяц', 'в год', 'кв.м', 'кв м', 'м²', 'км', 'размер', 'номер', 'адрес', 'телефон', 'дата', 'год выпуска']
+def amnt(s):
+    try: v=parse_amount(s)
+    except (ValueError,TypeError,OverflowError): return None
+    n=normalize_str(s)
+    if re.match(r'^\d+(?:[.,]\d+)?\s*м$',n):
+        return float(re.search(r'\d+(?:[.,]\d+)?',n).group().replace(',','.'))*1e6
+    if re.search(r'[’\']',s):
+        try: v=parse_amount(s.replace('’','').replace("'",''))
+        except (ValueError,TypeError,OverflowError): return None
+    return v
 
+def candidate_spans(messages):
+    buyers = [(i,str(m.get('text',''))) for i,m in enumerate(messages) if m.get('side') is False]
+    base = extract_candidates(messages)
+    items = defaultdict(dict)
+    for r in base:
+        j=r['msg_idx']; a=r['char_pos']; c=r['candidate']
+        # Existing regexp span boundaries reflect the exact source text.
+        items[j][(a,a+len(c))]=1
+    for j,(idx,s) in enumerate(buyers):
+        for pat in PATS:
+            for m in pat.finditer(s):
+                a,b=m.span()
+                b0=a+len(s[a:b].rstrip())
+                if b0>a:
+                    items[j].setdefault((a,b0),0)
+                    if s[b0-1]=='.' and b0>a+1:
+                        items[j].setdefault((a,b0-1),0)
+        # Also remove optional abbreviation dots from spans found by v1.
+        for a,b in list(items[j]):
+            if s[b-1:b]=='.' and b>a+1:
+                items[j].setdefault((a,b-1),0)
+    out=[]
+    for j,(idx,s) in enumerate(buyers):
+        for (a,b),baseflag in sorted(items[j].items()):
+            # Strip only boundary whitespace, and maintain source offsets.
+            orig=s[a:b]; raw=orig.strip()
+            if not raw or raw=='NONE':continue
+            a+=len(orig)-len(orig.lstrip());b=a+len(raw)
+            # Ignore digits inside anonymization placeholders.
+            if re.search(r'<[^<>]*$',s[:a]) and re.match(r'[^<>]*>',s[b:]):continue
+            value=amnt(raw)
+            if value is None or value<0:continue
+            out.append((j,idx,a,b,raw,value,baseflag))
+    return buyers,out
 
-def _cue_dict(text, prefix):
-    low = text.lower()
-    return {f'{prefix}_cue_{i}': int(cue in low) for i, cue in enumerate(POSITIVE_CUES)} | {
-        f'{prefix}_neg_{i}': int(cue in low) for i, cue in enumerate(NEGATIVE_CUES)
-    }
+def clip(s,n=180):
+    return s if len(s)<=n else s[:n//2]+' '+s[-n//2:]
 
-
-def build_features(candidate, vertical):
-    local = candidate['local']
-    before = candidate['before']
-    after = candidate['after']
-    full = candidate['buyer_text']
-    raw = candidate['candidate']
-    low = raw.lower()
-    amount = parse_amount(raw)
-    context = (before + ' ' + after).lower()
-    feat = {
-        'vertical': vertical,
-        'candidate': low,
-        'candidate_first': low.split()[0] if low.split() else '',
-        'candidate_last': low.split()[-1] if low.split() else '',
-        'has_digit': int(bool(re.search(r'\d', raw))),
-        'has_currency': int(bool(CURRENCY_RE.search(raw))),
-        'has_scale': int(bool(SCALE_RE.search(raw))),
-        'has_space': int(' ' in raw),
-        'has_decimal': int(bool(re.search(r'\d[.,]\d', raw))),
-        'has_range': int(bool(re.search(r'\d\s*[-–—]\s*\d', raw))),
-        'candidate_len': len(raw),
-        'digit_count': sum(ch.isdigit() for ch in raw),
-        'word_count': len(raw.split()),
-        'log_amount': math.log1p(max(0, amount)) if amount is not None else -1.0,
-        'amount_missing': int(amount is None),
-        'msg_position': candidate['msg_idx'] / max(1, candidate['msg_count'] - 1),
-        'char_position': candidate['char_pos'] / max(1, candidate['msg_len']),
-        'message_length': min(candidate['msg_len'], 3000),
-        'buyer_message_count': candidate['msg_count'],
-        'local_length': len(local),
-        'full_length': min(len(full), 10000),
-        'before_has_за': int(bool(re.search(r'\bза\s*$', before.lower()))),
-        'before_has_до': int(bool(re.search(r'\bдо\s*$', before.lower()))),
-        'after_question': int('?' in after[:20]),
-        'before_has_max': int(bool(re.search(r'максимум|макс\.?|крайняя|предел', before.lower()))),
-        'before_has_budget': int(bool(re.search(r'бюджет|располагаю|на руках|могу потратить', before.lower()))),
-        'before_has_price': int(bool(re.search(r'цен|стоим|дорого|торг', before.lower()))),
-        'local_question': int('?' in local),
-        'full_has_price_cue': int(bool(re.search(r'за\s+.{0,20}(?:отдадите|заберу|куплю)|бюджет|максимум|не больше|не более', full.lower()))),
-    }
-    feat.update(_cue_dict(context, 'near'))
-    feat.update(_cue_dict(full[:4000], 'full'))
-    return feat
-
-
-def candidate_text(candidate, vertical):
-    raw = candidate['candidate']
-    local = candidate['local']
-    # The local window is the most informative; a truncated full buyer context helps resolve references.
-    full = candidate['buyer_text']
-    if len(full) > 2500:
-        full = full[:1200] + ' ' + full[-1200:]
-    return f'ВЕРТИКАЛЬ {vertical} КАНДИДАТ {raw} КОНТЕКСТ {local} ПЕРЕПИСКА {full}'
-
-
-def build_candidate_rows(df, with_target=True):
-    rows=[]
-    skipped_positive=0
-    candidate_count=0
-    for row in df.itertuples(index=False):
-        try:
-            messages=json.loads(row.payload)
-        except Exception:
-            messages=[]
-        candidates=extract_candidates(messages)
-        candidate_count += len(candidates)
-        if not candidates:
-            if with_target and row.target != 'NONE': skipped_positive += 1
+def make_rows(df, with_target=False):
+    rows=[]; skipped=0; positives=0; total_target=0
+    for r in df.itertuples(index=False):
+        msgs=json.loads(r.payload)
+        buyers, spans=candidate_spans(msgs)
+        target=r.target if with_target else None
+        total_target+=int(target is not None and target!='NONE')
+        if with_target and target!='NONE' and not any(x[4]==target for x in spans):
+            skipped+=1
             continue
-        matches=[]
-        if with_target and row.target != 'NONE':
-            exact=[i for i,c in enumerate(candidates) if normalize_str(c['candidate']) == normalize_str(row.target)]
-            if exact:
-                matches=exact
-            else:
-                equivalent=[i for i,c in enumerate(candidates) if target_matches(c['candidate'], row.target)]
-                # If several spans have the same value, prefer the longest expression.
-                if equivalent:
-                    best=max(len(candidates[i]['candidate']) for i in equivalent)
-                    matches=[i for i in equivalent if len(candidates[i]['candidate']) == best]
-                else:
-                    skipped_positive += 1
-                    continue
-        for i,c in enumerate(candidates):
-            rec={
-                'chat_id': str(row.chat_id),
-                'vertical': row.vertical,
-                'candidate': c['candidate'],
-                'msg_idx': c['msg_idx'], 'char_pos': c['char_pos'], 'candidate_end': c['char_pos'] + len(c['candidate']),
-                'text': candidate_text(c, row.vertical),
-                'local_text': c['local'],
-                'features': build_features(c, row.vertical),
+        if not spans:continue
+        nums=[v[5] for v in spans]; maxv=max(nums); minv=min(nums)
+        counts=Counter(x[4] for x in spans)
+        seller_n = [str(m.get('text','')) for m in msgs if m.get('side') is True]
+        buyer_all=' '.join(clip(t,160) for _,t in buyers)
+        seller_all=' '.join(clip(t,160) for t in seller_n)
+        # Seller amounts are contextual evidence only; never output their spans.
+        sv=[]
+        for t in seller_n:
+            for mm in PATS[-1].finditer(t):
+                p=amnt(mm.group())
+                if p is not None and p>0:sv.append(p)
+        seen=set()
+        for j,idx,a,b,raw,val,baseflag in spans:
+            if (j,a,b) in seen:continue
+            seen.add((j,a,b))
+            msg=buyers[j][1]; before=msg[max(0,a-120):a]; after=msg[b:b+120]
+            prev=str(msgs[idx-1].get('text','')) if idx else ''
+            nxt=str(msgs[idx+1].get('text','')) if idx+1<len(msgs) else ''
+            prev_s=next((str(m.get('text','')) for m in reversed(msgs[:idx]) if m.get('side') is True),'')
+            next_s=next((str(m.get('text','')) for m in msgs[idx+1:] if m.get('side') is True),'')
+            low=raw.lower()
+            shape=re.sub(r'\d','D',low)
+            shape=re.sub(r'D{5,}','DDDDD',shape)
+            localnum=tokenize_num(before+' '+after)
+            feat={
+                'vert':r.vertical, 'raw':low, 'shape':shape, 'first':low.split()[0], 'last':low.split()[-1],
+                'nchar':min(len(raw),40)/10, 'ndigit':min(sum(c.isdigit() for c in raw),15)/4,
+                'logamount':math.log1p(val)/4,'logmax':math.log1p(maxv)/4,
+                'diffmax':(math.log1p(maxv)-math.log1p(val))/4,
+                'diffmin':(math.log1p(val)-math.log1p(minv))/4,
+                'ismax':int(val==maxv), 'rank':sum(z>val for z in nums)/max(1,len(nums)),
+                'numcand':min(len(spans),100)/15,'freq':min(counts[raw],10)/3,
+                'nmsgs':math.log1p(len(msgs)), 'buyerpos':j/max(1,len(buyers)-1),
+                'msgpos':idx/max(1,len(msgs)-1),'charpos':a/max(1,len(msg)),
+                'lenmsg':math.log1p(len(msg)),'standalone':int(msg.strip(' \t.!?')==raw),
+                'endsdot':int(raw.endswith('.')),'currency':int(bool(re.search(CURR+r'$',raw,re.I))),
+                'scale':int(bool(re.search(SCALE+r'$',raw,re.I))), 'space':int(any(c.isspace() for c in raw)),
+                'range':int(bool(re.search(r'\d\s*[-–—]\s*\d',raw))),
+                'comma':int(',' in raw),'digit':int(any(c.isdigit() for c in raw)),
+                'firstword':int(not msg[:a].strip()),'lastword':int(not msg[b:].strip(' \t.,!?')),
+                'orig':baseflag,
+                'after_question':int('?' in after[:25]),'before_za':int(bool(re.search(r'\bза\s*$',before,re.I))),
+                'before_do':int(bool(re.search(r'\bдо\s*$',before,re.I))),
+                'seller_same':int(val in sv),'seller_nearest':min((abs(math.log1p(v)-math.log1p(val)) for v in sv),default=6)/3,
+                'has_larger_span':int(any(k==j and aa<=a and bb>=b and (aa<a or bb>b) and vv==val for k,_,aa,bb,_,vv,_ in spans)),
+                'has_smaller_span':int(any(k==j and aa>=a and bb<=b and (aa>a or bb<b) and vv==val for k,_,aa,bb,_,vv,_ in spans)),
+                'left':msg[a-1:a] if a else '#','right':msg[b:b+1] if b<len(msg) else '#',
+                'beforelast':' '.join(tokenize_num(before).split()[-2:]),
+                'afterfirst':' '.join(tokenize_num(after).split()[:2]),
             }
-            if with_target:
-                rec['label']=int(i in matches)
-                rec['target']=row.target
-            rows.append(rec)
-    return rows, {'candidate_count':candidate_count,'candidate_rows':len(rows),'skipped_positive':skipped_positive}
-
+            for ctxname,ctx in [('near',before[-70:]+' '+after[:70]),('message',msg),('prev_s',prev_s),('next_s',next_s)]:
+                ctx=ctx.lower()
+                for ci,cue in enumerate(CUES_POS):feat[f'{ctxname}_p{ci}']=int(cue in ctx)
+                for ci,cue in enumerate(CUES_NEG):feat[f'{ctxname}_n{ci}']=int(cue in ctx)
+            # Vertical-specific interactions for shared classifier.
+            feat.update({f'{r.vertical}:{k}':v for k,v in list(feat.items()) if k not in ('raw','vert') and (isinstance(v,str) or v!=0)})
+            marked=tokenize_num(before[-100:])+' CAND '+shape+' END '+tokenize_num(after[:100])
+            adjacent= ' PREVSELLER '+tokenize_num(clip(prev_s,140))+' NEXTSELLER '+tokenize_num(clip(next_s,140))
+            whole=' BUYER '+tokenize_num(clip(buyer_all,500))+' SELLER '+tokenize_num(clip(seller_all,400))
+            feat={k:v for k,v in feat.items() if isinstance(v,str) or v!=0}
+            rec={'chat_id':r.chat_id,'vertical':r.vertical,'candidate':raw,'value':val,'feat':feat,
+                 'local':marked, 'context':marked+adjacent, 'whole':whole, 'label':int(raw==target),
+                 'before':before,'after':after,'message':msg,'prev_s':prev_s,'next_s':next_s,
+                 'prev':prev,'next':nxt,'msg_idx':idx,'span_start':a,'span_end':b}
+            rows.append(rec);positives+=rec['label']
+    return rows,{'rows':len(rows),'positive_candidates':positives,'unmatched_target':skipped,'total_price_dialogs':total_target}
 
 def vectorize_fit(rows):
-    word=TfidfVectorizer(ngram_range=(1,2), min_df=2, max_features=90000, sublinear_tf=True,
-                         strip_accents=None, token_pattern=r'(?u)\b\w+\b')
-    char=TfidfVectorizer(analyzer='char_wb', ngram_range=(3,5), min_df=3, max_features=80000,
-                         sublinear_tf=True, max_df=0.98)
-    dict_vec=DictVectorizer(sparse=True)
-    texts=[r['text'] for r in rows]
-    locals_=[r['local_text'] for r in rows]
-    feats=[r['features'] for r in rows]
-    X=hstack([word.fit_transform(texts), char.fit_transform(locals_), dict_vec.fit_transform(feats)], format='csr')
-    return X, {'word':word,'char':char,'dict':dict_vec}
+    specs = {
+      'word':('context', TfidfVectorizer(analyzer='word',ngram_range=(1,3), min_df=3,max_features=140000,sublinear_tf=True,dtype=np.float32,token_pattern=r'(?u)\b\w+\b')),
+      'char':('local', TfidfVectorizer(analyzer='char',ngram_range=(3,5), min_df=3,max_features=100000,sublinear_tf=True,dtype=np.float32)),
+      'full':('whole', TfidfVectorizer(analyzer='word',ngram_range=(1,2),min_df=4,max_features=85000,sublinear_tf=True,dtype=np.float32,token_pattern=r'(?u)\b\w+\b'))
+    }
+    mats=[]
+    for key,(field,vec) in specs.items():mats.append(vec.fit_transform([r[field] for r in rows]))
+    dic=DictVectorizer(dtype=np.float32)
+    mats.append(dic.fit_transform([r['feat'] for r in rows]))
+    return hstack(mats,format='csr'),(specs,dic)
 
+def vectorize_transform(rows,vectorizers):
+    specs,dic=vectorizers
+    mats=[vec.transform([r[field] for r in rows]) for field,vec in specs.values()]
+    mats.append(dic.transform([r['feat'] for r in rows]))
+    return hstack(mats,format='csr')
 
-def vectorize_transform(rows, vecs):
-    texts=[r['text'] for r in rows]
-    locals_=[r['local_text'] for r in rows]
-    feats=[r['features'] for r in rows]
-    return hstack([vecs['word'].transform(texts), vecs['char'].transform(locals_), vecs['dict'].transform(feats)], format='csr')
+def select(rows,score,threshold,amount_bonus=0.0, gate=True):
+    # Rank by confidence with small numerical preference, rather than taking
+    # every threshold-crossing unrelated high number at face value.
+    best={}
+    for i,(r,p) in enumerate(zip(rows,score)):
+        p=float(p)
+        if p<threshold:continue
+        rank=p+amount_bonus*math.log1p(r['value'])/10
+        key=(rank,p,len(r['candidate']))
+        cid=r['chat_id']
+        if cid not in best or key>best[cid][0]:best[cid]=(key,r['candidate'])
+    return {k:x[1] for k,x in best.items()}
 
-
-def make_output_mapping(rows):
-    votes=defaultdict(Counter)
-    for r in rows:
-        if r.get('label') == 1:
-            votes[normalize_str(r['candidate'])][r['target']] += 1
-    return {k:v.most_common(1)[0][0] for k,v in votes.items()}
-
-
-def output_for_candidate(candidate, mapping):
-    return mapping.get(normalize_str(candidate), candidate.strip())
-
-
-def macro_f1_exact(df, predictions):
-    per={}
-    for vertical in ['Goods','Transport','Realty','Services']:
-        part=df[df.vertical==vertical]
-        P=T=C=0
-        for r in part.itertuples(index=False):
-            pred=predictions.get(str(r.chat_id),'NONE')
-            truth=r.target
-            if truth!='NONE': T += 1
-            if pred!='NONE': P += 1
-            if pred!='NONE' and truth!='NONE' and pred==truth: C += 1
-        f1=(2*C/(P+T)) if P+T else 0.0
-        per[vertical]={'F1':f1,'P':P,'T':T,'C':C}
-    return sum(x['F1'] for x in per.values())/4, per
-
-
-def top_predictions(df, rows, probabilities, mapping):
-    by_chat=defaultdict(list)
-    for r,p in zip(rows, probabilities):
-        by_chat[r['chat_id']].append((float(p),r))
-    out={}
-    for chat_id in df.chat_id.astype(str):
-        vals=by_chat.get(chat_id,[])
-        if not vals:
-            out[chat_id]=('NONE',0.0)
-            continue
-        # Remove shorter overlapping spans when a longer candidate expresses the same amount
-        # (e.g. keep "5 000 р" instead of its nested candidate "5 000").
-        dropped=set()
-        for i,(_,a) in enumerate(vals):
-            for j,(_,b) in enumerate(vals):
-                if i==j or a.get('msg_idx') != b.get('msg_idx'):
-                    continue
-                overlap = a.get('char_pos',0) < b.get('candidate_end',0) and b.get('char_pos',0) < a.get('candidate_end',0)
-                if not overlap:
-                    continue
-                av=parse_amount(a['candidate']); bv=parse_amount(b['candidate'])
-                same=(av is not None and bv is not None and abs(av-bv) <= max(0.01,abs(av)*1e-6))
-                if same and len(a['candidate']) < len(b['candidate']):
-                    dropped.add(i)
-        kept=[v for i,v in enumerate(vals) if i not in dropped]
-        prob,rec=max(kept,key=lambda z:z[0])
-        cand=rec['candidate']
-        out[chat_id]=(output_for_candidate(cand,mapping),prob)
-    return out
+def counts(df,pred):
+    a=[pred.get(i,'NONE') for i in df.chat_id]
+    P=sum(s!='NONE' for s in a); T=sum(s!='NONE' for s in df.target)
+    C=sum(p==t and t!='NONE' for p,t in zip(a,df.target))
+    return {'P':P,'T':T,'C':C,'F1':2*C/(P+T) if P+T else 0}
