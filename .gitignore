@@ -1,0 +1,14 @@
+# Исходные переписки не загружать в GitHub
+data/*.csv
+data/*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Локальные результаты проверки
+val_predictions.csv
+*.log
+.DS_Store
